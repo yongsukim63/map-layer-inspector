@@ -7,6 +7,7 @@ import org.mapsforge.map.datastore.MapReadResult;
 import org.mapsforge.map.datastore.PointOfInterest;
 import org.mapsforge.map.datastore.Way;
 import org.mapsforge.map.reader.MapFile;
+import org.mapsforge.map.reader.header.MapFileException;
 import org.mapsforge.map.reader.header.MapFileInfo;
 
 import java.io.File;
@@ -16,11 +17,24 @@ import java.util.stream.Collectors;
 /**
  * mapsforge(.map) 벡터 맵의 레이어 구조 분석기.
  *
- * 사용법: MapLayerInspector <file.map> [radius=1] [zoom]
+ * 사용법: MapLayerInspector <file.map> [radius=1|all] [zoom]
  *   radius : 중심 타일 기준 주변 타일 반경 (1 → 3x3 타일 샘플링)
+ *            all 이면 맵 전체 영역을 스캔 (zoom 필수)
  *   zoom   : 지정 시 해당 줌 레벨만 분석, 생략 시 min~max 전체
  */
 public class MapLayerInspector {
+
+    static final String USAGE = "사용법: MapLayerInspector <file.map> [radius=1|all] [zoom]";
+
+    /** mapsforge 는 음수를 피하려고 OSM layer 값에 5를 더해 저장한다. */
+    static final int LAYER_OFFSET = 5;
+
+    /** 사용자 입력 오류. 스택 트레이스 없이 메시지만 출력한다. */
+    static class InputException extends Exception {
+        InputException(String message) {
+            super(message);
+        }
+    }
 
     /** 한 줌 레벨의 레이어별 통계 */
     static class ZoomStats {
@@ -31,18 +45,45 @@ public class MapLayerInspector {
         final SortedMap<Byte, Map<String, Integer>> poiKeys = new TreeMap<>();
     }
 
-    public static void main(String[] args) throws Exception {
-        if (args.length < 1) {
-            System.err.println("사용법: MapLayerInspector <file.map> [radius=1] [zoom]");
+    public static void main(String[] args) {
+        try {
+            run(args);
+        } catch (InputException e) {
+            System.err.println("오류: " + e.getMessage());
+            System.err.println(USAGE);
+            System.exit(1);
+        } catch (MapFileException e) {
+            System.err.println("오류: 맵 파일을 읽을 수 없습니다. 손상되었거나 mapsforge 형식이 아닐 수 있습니다. ("
+                    + e.getMessage() + ")");
             System.exit(1);
         }
+    }
+
+    static void run(String[] args) throws InputException {
+        if (args.length < 1 || args.length > 3) {
+            throw new InputException("인자는 1~3개여야 합니다.");
+        }
         File file = new File(args[0]);
-        int radius = args.length >= 2 ? Integer.parseInt(args[1]) : 1;
-        Integer onlyZoom = args.length >= 3 ? Integer.parseInt(args[2]) : null;
+        if (!file.isFile()) {
+            throw new InputException("맵 파일을 찾을 수 없습니다: " + file.getAbsolutePath());
+        }
+        boolean fullScan = args.length >= 2 && args[1].equalsIgnoreCase("all");
+        int radius = args.length >= 2 && !fullScan ? parseInt("radius", args[1]) : 1;
+        if (radius < 0) {
+            throw new InputException("radius 는 0 이상이어야 합니다: " + radius);
+        }
+        Integer onlyZoom = args.length >= 3 ? parseInt("zoom", args[2]) : null;
+        if (fullScan && onlyZoom == null) {
+            throw new InputException("전체 스캔(all)은 zoom 을 함께 지정해야 합니다. 예: all 14");
+        }
 
         MapFile mapFile = new MapFile(file);
         try {
             MapFileInfo info = mapFile.getMapFileInfo();
+            if (onlyZoom != null && (onlyZoom < info.zoomLevelMin || onlyZoom > info.zoomLevelMax)) {
+                throw new InputException("zoom " + onlyZoom + " 은(는) 이 맵의 범위("
+                        + info.zoomLevelMin + " ~ " + info.zoomLevelMax + ")를 벗어났습니다.");
+            }
             printHeader(file, info);
 
             LatLong center = info.startPosition != null
@@ -56,15 +97,30 @@ public class MapLayerInspector {
             }
 
             System.out.println();
-            System.out.printf("=== 레이어 구조 (샘플 중심: %.5f, %.5f / 반경 %d 타일) ===%n",
-                    center.latitude, center.longitude, radius);
+            if (fullScan) {
+                System.out.println("=== 레이어 구조 (맵 전체 영역) ===");
+            } else {
+                System.out.printf("=== 레이어 구조 (샘플 중심: %.5f, %.5f / 반경 %d 타일) ===%n",
+                        center.latitude, center.longitude, radius);
+                System.out.println("※ 중심 주변만 읽은 결과라 일부 layer 가 빠질 수 있습니다. 전체 스캔: all <zoom>");
+            }
 
             for (int z = zMin; z <= zMax; z++) {
-                ZoomStats stats = scanZoom(mapFile, info, center, z, radius);
+                ZoomStats stats = fullScan
+                        ? scanAll(mapFile, info, z)
+                        : scanAround(mapFile, info, center, z, radius);
                 printZoom(z, stats);
             }
         } finally {
             mapFile.close();
+        }
+    }
+
+    static int parseInt(String name, String value) throws InputException {
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            throw new InputException(name + " 값이 올바른 정수가 아닙니다: " + value);
         }
     }
 
@@ -77,7 +133,7 @@ public class MapLayerInspector {
         System.out.println("파일 버전     : " + info.fileVersion);
         System.out.println("생성일        : " + new Date(info.mapDate));
         System.out.println("투영법        : " + info.projectionName);
-        System.out.println("타일 크기     : " + info.tilesize);
+        System.out.println("타일 크기     : " + info.tilePixelSize);
         System.out.println("서브파일 수   : " + info.numberOfSubFiles);
         System.out.println("줌 범위       : " + info.zoomLevelMin + " ~ " + info.zoomLevelMax);
         System.out.println("시작 줌       : " + info.startZoomLevel);
@@ -107,19 +163,35 @@ public class MapLayerInspector {
 
     // ---------------------------------------------------------------- 스캔
 
-    static ZoomStats scanZoom(MapFile mapFile, MapFileInfo info, LatLong center, int zoom, int radius) {
-        ZoomStats s = new ZoomStats();
+    /** 중심 타일 주변 (2*radius+1)² 타일을 읽는다. */
+    static ZoomStats scanAround(MapFile mapFile, MapFileInfo info, LatLong center, int zoom, int radius) {
         byte z = (byte) zoom;
         int max = (1 << zoom) - 1;
+        int r = Math.min(radius, max); // 맵 밖의 타일은 읽지 않도록 제한
         int cx = MercatorProjection.longitudeToTileX(center.longitude, z);
         int cy = MercatorProjection.latitudeToTileY(center.latitude, z);
+        return scanTiles(mapFile, info, z,
+                Math.max(0, cx - r), Math.min(max, cx + r),
+                Math.max(0, cy - r), Math.min(max, cy + r));
+    }
 
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dy = -radius; dy <= radius; dy++) {
-                int x = cx + dx, y = cy + dy;
-                if (x < 0 || y < 0 || x > max || y > max) continue;
+    /** 헤더의 BBox 에 걸치는 모든 타일을 읽는다. */
+    static ZoomStats scanAll(MapFile mapFile, MapFileInfo info, int zoom) {
+        byte z = (byte) zoom;
+        BoundingBox bb = info.boundingBox;
+        return scanTiles(mapFile, info, z,
+                MercatorProjection.longitudeToTileX(bb.minLongitude, z),
+                MercatorProjection.longitudeToTileX(bb.maxLongitude, z),
+                MercatorProjection.latitudeToTileY(bb.maxLatitude, z),
+                MercatorProjection.latitudeToTileY(bb.minLatitude, z));
+    }
 
-                Tile tile = new Tile(x, y, z, info.tilesize);
+    static ZoomStats scanTiles(MapFile mapFile, MapFileInfo info, byte z,
+                               int xMin, int xMax, int yMin, int yMax) {
+        ZoomStats s = new ZoomStats();
+        for (int x = xMin; x <= xMax; x++) {
+            for (int y = yMin; y <= yMax; y++) {
+                Tile tile = new Tile(x, y, z, info.tilePixelSize);
                 MapReadResult r = mapFile.readMapData(tile);
                 if (r == null) continue;
 
@@ -156,11 +228,16 @@ public class MapLayerInspector {
             return;
         }
         for (byte layer : layers) {
-            System.out.printf("  layer %+d : way %d, poi %d%n", layer,
+            System.out.printf("  %s : way %d, poi %d%n", layerLabel(layer),
                     s.wayCount.getOrDefault(layer, 0), s.poiCount.getOrDefault(layer, 0));
             printTopKeys("    way 태그 키", s.wayKeys.get(layer));
             printTopKeys("    poi 태그 키", s.poiKeys.get(layer));
         }
+    }
+
+    static String layerLabel(byte stored) {
+        int osm = stored - LAYER_OFFSET;
+        return "OSM layer " + (osm > 0 ? "+" : "") + osm + " (저장값 " + stored + ")";
     }
 
     static void printTopKeys(String label, Map<String, Integer> keys) {
