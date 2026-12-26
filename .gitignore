@@ -3,3 +3,6 @@ target/
 *.iml
 .vscode/
 *.map
+default-map.txt
+hs_err_pid*
+replay_pid*

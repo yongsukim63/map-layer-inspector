@@ -11,20 +11,27 @@ import org.mapsforge.map.reader.header.MapFileException;
 import org.mapsforge.map.reader.header.MapFileInfo;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.stream.Collectors;
 
 /**
  * mapsforge(.map) 벡터 맵의 레이어 구조 분석기.
  *
- * 사용법: MapLayerInspector <file.map> [radius=1|all] [zoom]
+ * 사용법: MapLayerInspector [file.map] [radius=1|all] [zoom]
+ *   file.map : 생략 시 DEFAULT_MAP_FILE 에 적힌 맵을 분석
  *   radius : 중심 타일 기준 주변 타일 반경 (1 → 3x3 타일 샘플링)
  *            all 이면 맵 전체 영역을 스캔 (zoom 필수)
  *   zoom   : 지정 시 해당 줌 레벨만 분석, 생략 시 min~max 전체
  */
 public class MapLayerInspector {
 
-    static final String USAGE = "사용법: MapLayerInspector <file.map> [radius=1|all] [zoom]";
+    static final String USAGE = "사용법: MapLayerInspector [file.map] [radius=1|all] [zoom]";
+
+    /** 인자 없이 실행할 때 분석할 맵 파일의 경로를 적어 두는 파일. PC마다 다르므로 저장소에 넣지 않는다. */
+    static final String DEFAULT_MAP_FILE = "default-map.txt";
 
     /** mapsforge 는 음수를 피하려고 OSM layer 값에 5를 더해 저장한다. */
     static final int LAYER_OFFSET = 5;
@@ -60,10 +67,10 @@ public class MapLayerInspector {
     }
 
     static void run(String[] args) throws InputException {
-        if (args.length < 1 || args.length > 3) {
-            throw new InputException("인자는 1~3개여야 합니다.");
+        if (args.length > 3) {
+            throw new InputException("인자는 3개까지 쓸 수 있습니다.");
         }
-        File file = new File(args[0]);
+        File file = new File(args.length >= 1 ? args[0] : defaultMap());
         if (!file.isFile()) {
             throw new InputException("맵 파일을 찾을 수 없습니다: " + file.getAbsolutePath());
         }
@@ -114,6 +121,16 @@ public class MapLayerInspector {
         } finally {
             mapFile.close();
         }
+    }
+
+    static String defaultMap() throws InputException {
+        try {
+            String path = Files.readString(Path.of(DEFAULT_MAP_FILE)).replace("\uFEFF", "").trim();
+            if (!path.isEmpty()) return path;
+        } catch (IOException e) {
+            // 아래에서 안내한다.
+        }
+        throw new InputException("맵 파일을 지정하거나 " + DEFAULT_MAP_FILE + " 에 기본 맵의 경로를 적어 주세요.");
     }
 
     static int parseInt(String name, String value) throws InputException {
